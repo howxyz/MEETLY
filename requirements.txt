@@ -1,4 +1,8 @@
 fastapi>=0.110
+# FastAPI 0.165's built-in telemetry calls opentelemetry's get_logger() positionally, and
+# opentelemetry-api 1.46.0 (2026-12-04) made that argument keyword-only: every request then
+# fails with a 500. Lift this cap once FastAPI ships a release that works with 1.46+.
+opentelemetry-api<1.46
 uvicorn[standard]
 itsdangerous
 authlib>=1.3
