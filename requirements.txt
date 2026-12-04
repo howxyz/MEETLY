@@ -15,4 +15,5 @@ google-cloud-storage
 google-cloud-run
 google-auth
 requests
+numpy            # similarity search over the meeting index (app/index.py)
 weasyprint>=62   # the Meetly PDF of the minutes (needs the Pango system library)
