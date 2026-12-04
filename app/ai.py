@@ -321,6 +321,9 @@ RULES
 - Always say WHICH meeting (title + date) each fact comes from.
 - Cite a timestamp, e.g. [00:14:32], ONLY when you take the fact from a passage. When you take it
   from a summary, say so instead of inventing a time.
+- A timestamp written with a leading ~ is approximate: it falls inside one long uninterrupted
+  stretch of speech where only the start time is known. Present it as approximate, e.g.
+  "around 00:14:30", never as an exact citation.
 - For questions about one detail, prefer the passages: they are the speakers' own words.
 - For sweeping questions ("summarize everything", "all the decisions", "what changed over time"),
   work from the SUMMARIES of all meetings, and use the passages only for supporting detail.
@@ -334,7 +337,8 @@ RULES
 
 
 def _passage_block(row) -> str:
-    head = f"[{row['start_ts']}-{row['end_ts']}]"
+    approx = "~" if (row["approx"] if "approx" in row.keys() else 0) else ""
+    head = f"[{approx}{row['start_ts']}-{approx}{row['end_ts']}]"
     if row["section_title"]:
         head += f" section: {row['section_title']}"
     if row["speakers"]:
@@ -355,6 +359,14 @@ def build_search_prompt(meetings: List[dict], question: str) -> Optional[str]:
 
     if not config.SEARCH_ENABLED or not meetings:
         return None
+
+    # Retrieval is a trade: it buys room and cost at the price of throwing passages away. While
+    # every transcript still fits comfortably, that trade is a pure loss - so don't make it.
+    # Search switches itself on only once the meetings outgrow the context.
+    total = sum(len(m.get("transcript") or "") for m in meetings)
+    if total < config.SEARCH_MIN_CHARS:
+        return None
+
     ids = [m["id"] for m in meetings]
     indexed = index.indexed_ids()
     if not indexed.intersection(ids):     # nothing indexed yet - let the old path handle it

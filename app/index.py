@@ -43,6 +43,7 @@ RRF_K = 60               # standard Reciprocal Rank Fusion constant
 CANDIDATES = 40           # how many to pull from each search before fusing
 
 _STAMP = re.compile(r"\[\s*(\d{1,2}):(\d{2}):(\d{2})\s*\]")
+_SENTENCE_END = re.compile(r"(?<=[.!?؟۔])\s+|(?<=[\n])")   # split points inside one long turn
 _SPEAKER = re.compile(r"([^\n:]{1,60}?)\s*:\s*(.*)", re.S)
 _RANGE = re.compile(r"(\d{1,2}:\d{2}:\d{2})\s*[-–]\s*(\d{1,2}:\d{2}:\d{2})")
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
@@ -120,16 +121,60 @@ def _section_at(sections: Sequence[Tuple[int, int, str]], when: int) -> Optional
     return None
 
 
+def _split_long_turn(turn: dict, next_start: Optional[int]) -> List[dict]:
+    """One speaker talking without a break has no boundary to cut on, so cut on sentences.
+
+    A monologue - a demo, a presentation, a training session - can run for an hour as a single
+    turn. Left whole it would become one enormous passage and retrieval over it would be
+    meaningless. The pieces get their time interpolated across the turn (people speak at a fairly
+    steady pace, the same assumption _spread_times already makes) and are marked approximate, so
+    the chatbot can say "around 00:12:00" instead of citing a time it does not really know.
+    """
+    text = turn["text"]
+    if len(text) <= MAX_CHARS:
+        return [turn]
+
+    pieces, buf = [], ""
+    for part in _SENTENCE_END.split(text):
+        if not part:
+            continue
+        if buf and len(buf) + len(part) > TARGET_CHARS:
+            pieces.append(buf.strip())
+            buf = ""
+        buf += part if buf else part.lstrip()
+        while len(buf) > MAX_CHARS:          # one sentence longer than the ceiling: hard cut
+            pieces.append(buf[:MAX_CHARS].strip())
+            buf = buf[MAX_CHARS:]
+    if buf.strip():
+        pieces.append(buf.strip())
+    if len(pieces) <= 1:
+        return [turn]
+
+    span = max((next_start if next_start is not None else turn["start"] + len(text) // 15)
+               - turn["start"], len(pieces))
+    out = []
+    for i, piece in enumerate(pieces):
+        out.append({"start": turn["start"] + span * i // len(pieces),
+                    "speaker": turn["speaker"], "text": piece, "approx": i > 0})
+    return out
+
+
 def chunk_transcript(transcript: str, duration: Optional[float] = None,
                      analysis: Optional[dict] = None) -> List[dict]:
-    """Cut a transcript into passages on SPEAKER BOUNDARIES (never mid-sentence).
+    """Cut a transcript into passages, on speaker boundaries where there are any.
 
     Each passage knows its start time, who spoke in it, and which analysed section it falls in -
-    all of which the retrieval step cites back to the user.
+    all of which the retrieval step cites back to the user. A turn too long to be a passage on its
+    own is cut on sentence boundaries; never mid-sentence unless a single sentence is enormous.
     """
-    turns = _turns(repair_times(transcript or "", duration))
-    if not turns:
+    raw = _turns(repair_times(transcript or "", duration))
+    if not raw:
         return []
+
+    turns: List[dict] = []
+    for i, t in enumerate(raw):
+        nxt = raw[i + 1]["start"] if i + 1 < len(raw) else (int(duration) if duration else None)
+        turns.extend(_split_long_turn(t, nxt))
     sections = _sections(analysis)
 
     chunks: List[dict] = []
@@ -140,11 +185,11 @@ def chunk_transcript(transcript: str, duration: Optional[float] = None,
             return
         start = buf[0]["start"]
         speakers = list(dict.fromkeys(t["speaker"] for t in buf if t["speaker"]))
-        body = "\n".join(
-            (f"[{hms(t['start'])}] {t['speaker']}: {t['text']}" if t["speaker"]
-             else f"[{hms(t['start'])}] {t['text']}")
-            for t in buf
-        )
+        def line(t):
+            stamp = ("~" if t.get("approx") else "") + hms(t["start"])
+            return f"[{stamp}] {t['speaker']}: {t['text']}" if t["speaker"] else f"[{stamp}] {t['text']}"
+
+        body = "\n".join(line(t) for t in buf)
         chunks.append({
             "chunk_index": len(chunks),
             "start_sec": start,
@@ -152,17 +197,24 @@ def chunk_transcript(transcript: str, duration: Optional[float] = None,
             "end_ts": hms(buf[-1]["start"]),
             "speakers": ", ".join(speakers),
             "section_title": _section_at(sections, start) or "",
+            "approx": int(any(t.get("approx") for t in buf)),
             "text": body,
         })
+
+    def weight(items):
+        return sum(len(t["text"]) + 20 for t in items)
 
     size = 0
     for turn in turns:
         piece = len(turn["text"]) + 20
-        # a single very long turn becomes its own chunk rather than bloating the current one
         if buf and (size + piece > MAX_CHARS or size >= TARGET_CHARS):
             flush()
-            buf = buf[-OVERLAP_TURNS:] if OVERLAP_TURNS else []
-            size = sum(len(t["text"]) + 20 for t in buf)
+            keep = buf[-OVERLAP_TURNS:] if OVERLAP_TURNS else []
+            # carry the overlap only when it still leaves room: with long turns it would push the
+            # next chunk straight past the ceiling, and widening already restores the continuity
+            if weight(keep) + piece > MAX_CHARS:
+                keep = []
+            buf, size = keep, weight(keep)
         buf.append(turn)
         size += piece
     flush()
@@ -221,6 +273,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     end_ts        TEXT,
     speakers      TEXT,
     section_title TEXT,
+    approx        INTEGER DEFAULT 0,   -- 1 = start_ts is interpolated inside a long monologue
     text          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chunks_by_meeting ON chunks(meeting_id, chunk_index);
@@ -296,9 +349,9 @@ def index_meeting(meeting_id: str, meeting: Optional[dict] = None, log=lambda s:
         for c, vec in zip(chunks, vectors):
             cur = con.execute(
                 "INSERT INTO chunks (meeting_id, title, date, chunk_index, start_sec, start_ts, end_ts,"
-                " speakers, section_title, text) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                " speakers, section_title, approx, text) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (meeting_id, title, date, c["chunk_index"], c["start_sec"], c["start_ts"], c["end_ts"],
-                 c["speakers"], c["section_title"], c["text"]))
+                 c["speakers"], c["section_title"], c.get("approx", 0), c["text"]))
             rid = cur.lastrowid
             con.execute("INSERT INTO vectors (chunk_id, embedding) VALUES (?,?)", (rid, vec))
             con.execute("INSERT INTO chunks_fts (rowid, text, speakers, section_title) VALUES (?,?,?,?)",

@@ -32,6 +32,9 @@ EMBED_MODEL = _get("EMBED_MODEL", "text-embedding-3-small")
 EMBED_BATCH = int(_get("EMBED_BATCH", "64"))        # chunks per embeddings request
 RETRIEVE_K = int(_get("RETRIEVE_K", "14"))          # passages sent to the model per question
 SEARCH_ENABLED = _get("SEARCH_ENABLED", "1") != "0"  # "0" falls back to packing full transcripts
+# Below this much transcript, packing everything is both affordable and strictly more accurate,
+# so search stays out of the way. ~500k chars is roughly 10 one-hour meetings.
+SEARCH_MIN_CHARS = int(_get("SEARCH_MIN_CHARS", "500000"))
 
 # --- Website ---
 APP_URL = _get("APP_URL", "http://localhost:8000").rstrip("/")   # public address of the site
