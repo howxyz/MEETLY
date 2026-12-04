@@ -217,13 +217,27 @@ RULES
 - Answer ONLY from these meetings. Never guess or use outside knowledge.
 - Always say WHICH meeting (title + date) each fact comes from, plus the timestamp, e.g. [00:14:32].
 - If several meetings discuss a topic, compare them and point out what changed over time.
-- If the answer is in none of them, say so clearly.
+- Every meeting below carries its SUMMARY. Only some carry the FULL TRANSCRIPT; the rest are
+  marked "TRANSCRIPT NOT LOADED".
+- Cite timestamps ONLY for meetings whose transcript is loaded. For the others, cite the meeting
+  title and date alone, and make clear the detail comes from that meeting's summary.
+- If the answer is in none of the summaries, say so - and if any meeting is marked
+  "TRANSCRIPT NOT LOADED", add that the detail may still be in one of those recordings, and that
+  opening that meeting's own chat will search it in full.
+- NEVER state that a topic was never discussed when any transcript is missing. Say instead that you
+  cannot see it in what you were given here.
 - Reply in the same language the user writes in (Arabic or English). Be concise.
 
 {meetings}
 """
 
 MAX_CONTEXT_CHARS = 2_500_000   # stays well inside Luna's ~1M-token context
+SUMMARY_BUDGET = 400_000        # every meeting's summary goes in first; transcripts fill what is left
+
+
+def _meeting_header(i: int, m: dict) -> str:
+    date = m.get("date") or m["created_at"][:10]
+    return f'==================== MEETING {i}: "{m["title"]}" ({date}) ===================='
 
 
 def build_prompt(meetings: List[dict]) -> str:
@@ -235,14 +249,45 @@ def build_prompt(meetings: List[dict]) -> str:
             analysis=json.dumps(m.get("analysis") or {}, ensure_ascii=False),
             transcript=repair_times(m.get("transcript", ""), m.get("duration_sec")),
         )
-    blocks, used = [], 0
-    for i, m in enumerate(meetings, start=1):   # newest first; stop before the context is full
-        block = (f"==================== MEETING {i}: \"{m['title']}\" ({m.get('date') or m['created_at'][:10]}) "
-                 f"====================\nSUMMARY:\n{m.get('summary_md', '')}\n\nTRANSCRIPT:\n{repair_times(m.get('transcript', ''), m.get('duration_sec'))}\n")
-        if used + len(block) > MAX_CONTEXT_CHARS:
-            break
-        blocks.append(block)
-        used += len(block)
+
+    # FIX: the old version packed transcripts (newest first) and silently stopped when the context
+    # filled up, so the model never learned that older meetings existed - and answered "not
+    # mentioned" about meetings it had never been shown. Now EVERY meeting contributes its summary,
+    # transcripts fill whatever room is left, and anything missing is labelled so the model can say
+    # what it cannot see instead of denying it.
+    summaries, used = [], 0
+    for m in meetings:
+        s = (m.get("summary_md") or "").strip() or "(no summary available for this meeting)"
+        if used + len(s) > SUMMARY_BUDGET:
+            s = s[:2000].rstrip() + "\n[... summary shortened to fit the context ...]"
+        summaries.append(s)
+        used += len(s)
+
+    transcripts: Dict[int, str] = {}
+    for i, m in enumerate(meetings, start=1):   # newest first; a big one that does not fit is skipped,
+        t = repair_times(m.get("transcript", ""), m.get("duration_sec"))   # not an end to the loop
+        if not t or used + len(t) > MAX_CONTEXT_CHARS:
+            continue
+        transcripts[i] = t
+        used += len(t)
+
+    blocks = []
+    for i, m in enumerate(meetings, start=1):
+        body = f"SUMMARY:\n{summaries[i - 1]}\n\n" + (
+            f"FULL TRANSCRIPT:\n{transcripts[i]}\n" if i in transcripts else
+            "TRANSCRIPT NOT LOADED - only the summary above is available for this meeting, so its\n"
+            "timestamps cannot be cited and details spoken in it may be missing.\n")
+        blocks.append(f"{_meeting_header(i, m)}\n{body}")
+
+    missing = [m for i, m in enumerate(meetings, start=1) if i not in transcripts]
+    if missing:
+        names = "; ".join(f'"{m["title"]}" ({m.get("date") or m["created_at"][:10]})' for m in missing)
+        blocks.append(
+            "==================== NOTE TO THE ASSISTANT ====================\n"
+            f"{len(missing)} of the {len(meetings)} meetings above are summary-only, with no transcript: "
+            f"{names}.\nWhat was said in those meetings is largely absent from this context. If the user "
+            "asks about something you cannot find, say you cannot see it in what is loaded and name "
+            "those meetings - never conclude it was not discussed.\n")
     return ALL_MEETINGS_PROMPT.format(meetings="\n".join(blocks))
 
 
@@ -256,3 +301,97 @@ def chat_stream(system_prompt: str, messages: List[Dict[str, str]]) -> Iterator[
             yield event.delta
         elif event.type in ("response.failed", "error"):
             raise RuntimeError(getattr(event, "message", None) or "The model returned an error.")
+
+
+# ============================================================
+# "All meetings" chat backed by search (app/index.py)
+# ============================================================
+
+SEARCH_PROMPT = """You are a meeting assistant with access to all of the user's meetings.
+
+You are given TWO kinds of material:
+1. SUMMARY - the minutes of EVERY meeting the user has. This is your complete, reliable picture of
+   what each meeting was about.
+2. RELEVANT PASSAGES - the parts of the actual recordings that a search returned for the current
+   question. These are verbatim and carry timestamps, but they are only excerpts: a meeting with no
+   passage below was simply not matched by this question, NOT a meeting where nothing happened.
+
+RULES
+- Answer ONLY from the material below. Never guess or use outside knowledge.
+- Always say WHICH meeting (title + date) each fact comes from.
+- Cite a timestamp, e.g. [00:14:32], ONLY when you take the fact from a passage. When you take it
+  from a summary, say so instead of inventing a time.
+- For questions about one detail, prefer the passages: they are the speakers' own words.
+- For sweeping questions ("summarize everything", "all the decisions", "what changed over time"),
+  work from the SUMMARIES of all meetings, and use the passages only for supporting detail.
+- If several meetings touch the topic, compare them and point out what changed over time.
+- If you cannot find the answer, say so plainly, and add that the user can open a single meeting's
+  own chat, where the full recording is searched word by word.
+- Reply in the same language the user writes in (Arabic or English). Be concise.
+
+{meetings}
+"""
+
+
+def _passage_block(row) -> str:
+    head = f"[{row['start_ts']}-{row['end_ts']}]"
+    if row["section_title"]:
+        head += f" section: {row['section_title']}"
+    if row["speakers"]:
+        head += f" | speakers: {row['speakers']}"
+    return f"{head}\n{row['text']}"
+
+
+def build_search_prompt(meetings: List[dict], question: str) -> Optional[str]:
+    """The "all meetings" prompt built from retrieval instead of whole transcripts.
+
+    Every meeting still contributes its summary, so sweeping questions ("what changed over time",
+    "all the decisions") keep working - that is the part plain RAG gets wrong. The passages add the
+    speakers' exact words, with timestamps, for whatever the question actually asks.
+
+    Returns None when retrieval cannot be used at all, so the caller can fall back to build_prompt.
+    """
+    from . import index   # imported here: index imports this module
+
+    if not config.SEARCH_ENABLED or not meetings:
+        return None
+    ids = [m["id"] for m in meetings]
+    indexed = index.indexed_ids()
+    if not indexed.intersection(ids):     # nothing indexed yet - let the old path handle it
+        return None
+
+    rows = index.search(question, [i for i in ids if i in indexed])
+    by_meeting: Dict[str, list] = {}
+    for r in rows:
+        by_meeting.setdefault(r["meeting_id"], []).append(r)
+
+    # oldest first, so "what changed over time" reads in the right direction
+    ordered = sorted(meetings, key=lambda m: (m.get("date") or (m.get("created_at") or "")[:10]))
+
+    blocks, used = [], 0
+    for i, m in enumerate(ordered, start=1):
+        summary = (m.get("summary_md") or "").strip() or "(no summary available for this meeting)"
+        if used + len(summary) > SUMMARY_BUDGET:
+            summary = summary[:2000].rstrip() + "\n[... summary shortened to fit the context ...]"
+        used += len(summary)
+
+        body = f"SUMMARY:\n{summary}\n\n"
+        hits = by_meeting.get(m["id"])
+        if hits:
+            body += "RELEVANT PASSAGES FROM THE RECORDING:\n" + "\n\n".join(_passage_block(r) for r in hits) + "\n"
+        elif m["id"] in indexed:
+            body += "RELEVANT PASSAGES: none of this meeting's passages matched the question.\n"
+        else:
+            body += ("RELEVANT PASSAGES: this meeting is not in the search index yet, so only its "
+                     "summary above is available.\n")
+        blocks.append(f"{_meeting_header(i, m)}\n{body}")
+
+    not_indexed = [m for m in ordered if m["id"] not in indexed]
+    if not_indexed:
+        names = "; ".join(f'"{m["title"]}" ({m.get("date") or m["created_at"][:10]})' for m in not_indexed)
+        blocks.append(
+            "==================== NOTE TO THE ASSISTANT ====================\n"
+            f"{len(not_indexed)} meeting(s) are present as summary only, with no searchable passages: "
+            f"{names}.\nIf the answer is not in their summaries, say you cannot see the detail for those "
+            "meetings rather than concluding it was never discussed.\n")
+    return SEARCH_PROMPT.format(meetings="\n".join(blocks))

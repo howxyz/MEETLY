@@ -25,6 +25,14 @@ TRANSCRIBE_MODEL = _get("TRANSCRIBE_MODEL", "gemini-2.5-flash")
 ANALYSIS_MODEL = _get("ANALYSIS_MODEL", "gpt-6-luna")
 CHAT_MODEL = _get("CHAT_MODEL", "gpt-6-luna")
 
+# --- Cross-meeting search (app/index.py) ---
+# Used only by the "all meetings" chat. Change EMBED_MODEL and the whole index must be rebuilt
+# (python -m app.backfill --rebuild), because vectors from two models are not comparable.
+EMBED_MODEL = _get("EMBED_MODEL", "text-embedding-3-small")
+EMBED_BATCH = int(_get("EMBED_BATCH", "64"))        # chunks per embeddings request
+RETRIEVE_K = int(_get("RETRIEVE_K", "14"))          # passages sent to the model per question
+SEARCH_ENABLED = _get("SEARCH_ENABLED", "1") != "0"  # "0" falls back to packing full transcripts
+
 # --- Website ---
 APP_URL = _get("APP_URL", "http://localhost:8000").rstrip("/")   # public address of the site
 SESSION_SECRET = _get("SESSION_SECRET", "dev-only-change-me")

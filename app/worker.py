@@ -69,6 +69,18 @@ def process(meeting_id: str):
         # 4) The email to everyone, with the Meetly PDF of the minutes attached
         sent = deliver(meeting_id, log, status)
 
+        # 5) Index the transcript so the "all meetings" chat can search it.
+        # Deliberately last and deliberately swallowed: a meeting that is transcribed, summarized and
+        # emailed is a finished meeting. If indexing fails, the "all meetings" chat falls back to
+        # packing this meeting's summary into the context (see ai.build_prompt), and a later
+        # "Try again" or `python -m app.backfill` picks it up.
+        if config.SEARCH_ENABLED:
+            try:
+                from . import index
+                index.index_meeting(meeting_id, log=log)
+            except Exception as e:
+                log(f"⚠️ Search indexing failed, the meeting itself is fine: {type(e).__name__}: {e}")
+
         store.update(meeting_id, status="done", emails_sent=sent, error=None)
         log("🎉 Done")
         if m["source"]["type"] == "upload":

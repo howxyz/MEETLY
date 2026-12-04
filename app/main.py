@@ -357,6 +357,11 @@ async def delete_meeting(mid: str, user=Depends(current_user)):
     if m["source"]["type"] == "upload":
         blobs.delete(m["source"]["ref"])
     get_store().delete(mid)
+    try:            # the search index must not keep passages from a deleted meeting
+        from . import index
+        index.remove_meeting(mid)
+    except Exception:
+        pass
     return {"ok": True}
 
 
@@ -386,8 +391,20 @@ async def chat(body: ChatRequest, user=Depends(current_user)):
             raise HTTPException(400, "This meeting is still being processed.")
         meetings = [m]
 
-    system = ai.build_prompt(meetings)
     messages = [msg.model_dump() for msg in body.messages]
+
+    # One meeting -> its whole transcript goes in the context: nothing beats seeing all of it.
+    # All meetings -> search for the passages this question needs (every summary still goes in).
+    # Any problem with the index falls back to the old packing, so chat never breaks because of it.
+    system = None
+    if body.meeting_id == "all":
+        question = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+        try:
+            system = ai.build_search_prompt(meetings, question)
+        except Exception as e:
+            print(f"⚠️ search failed, falling back to full transcripts: {type(e).__name__}: {e}", flush=True)
+    if system is None:
+        system = ai.build_prompt(meetings)
 
     def gen():
         try:
