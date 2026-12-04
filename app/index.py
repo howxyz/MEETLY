@@ -295,6 +295,20 @@ CREATE TABLE IF NOT EXISTS indexed_meetings (
 """
 
 
+# Columns added after an index may already exist on disk. CREATE TABLE IF NOT EXISTS will not add
+# them to a table that is already there, so they are applied once, on open. Keep appending here
+# rather than editing SCHEMA alone, or a running install breaks on the next insert.
+ADDED_COLUMNS = {"approx": "INTEGER DEFAULT 0"}
+
+
+def _migrate(con: sqlite3.Connection):
+    have = {r[1] for r in con.execute("PRAGMA table_info(chunks)")}
+    for name, ddl in ADDED_COLUMNS.items():
+        if name not in have:
+            con.execute(f"ALTER TABLE chunks ADD COLUMN {name} {ddl}")
+    con.commit()
+
+
 def db_path():
     return config.DATA_DIR / "index.db"
 
@@ -306,6 +320,7 @@ def connect() -> sqlite3.Connection:
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA foreign_keys=ON")
     con.executescript(SCHEMA)
+    _migrate(con)
     return con
 
 
