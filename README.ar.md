@@ -1,194 +1,134 @@
-# Meetly
+# Meetly — محاضر الاجتماعات
 
-Meeting recordings in, written minutes out.
+[English version of this file](README.md)
 
-Anyone signs in with Google, uploads a recording (from their device or a Google Drive link), and
-Meetly transcribes it, writes the minutes, emails every attendee a branded PDF, and lets them ask
-questions about the meeting — one meeting at a time, or across all of them.
+موقع عام: أي حد بيسجل دخول بحساب Google، بيرفع تسجيل اجتماع (من جهازه أو رابط Google Drive)،
+وبيوصل المحضر للحضور بالإيميل، وبيقدر يسأل عن أي اجتماع (أو عن كلهم مع بعض).
 
-Live at **[meetly.cyou](https://meetly.cyou)** · [النسخة العربية من هذا الملف](README.ar.md)
-
----
-
-## How it works
+## كيف بيشتغل
 
 ```
-Browser (web/ → Next.js)  ←→  FastAPI backend (app/main.py)  ←→  Store (Firestore, or JSON in data/)
+المتصفح (web/ → Next.js)  ←→  الباك إند FastAPI (app/main.py)  ←→  قاعدة البيانات (Firestore أو ملفات data/)
                                 │
-                                └→ Background worker (app/worker.py):
-                                   video → Gemini (transcript) → GPT-6 Luna (minutes)
-                                         → branded PDF emailed to attendees (app/pdf.py)
-                                         → search index (app/index.py)
+                                └→ العامل بالخلفية (app/worker.py):
+                                   الفيديو → Gemini (نص) → GPT-6 Luna (محضر) → PDF بهوية Meetly بالإيميل
+                                                                              → فهرس البحث (app/index.py)
 ```
 
-| Path | What it does |
+| الملف | شو بيعمل |
 |---|---|
-| `web/` | Front end, "Studio / On Air" design: Next.js + GSAP + Lenis |
-| `web/app/page.js` | Landing page, six scenes |
-| `web/app/login`, `meetings`, `new`, `chat`, `privacy` | Sign-in, archive and minutes, new meeting, Ask Meetly, privacy |
-| `web/lib/i18n.js` | Every string, Arabic and English |
-| `web/app/globals.css`, `landing.css`, `app.css` | Colors, fonts, texture |
-| `web/out/` | The **built** site. This is what FastAPI serves |
-| `app/main.py` | Backend: auth, the whole API, and serving `web/out` |
-| `app/worker.py` | Processes one meeting end to end |
-| `app/ai.py` | Gemini for transcription, Luna for minutes and answers |
-| `app/index.py` | Cross-meeting search index (chunking + embeddings + hybrid search) |
-| `app/backfill.py` | Indexes meetings processed before the index existed |
-| `app/schema.py` | Analysis output schema + the pipeline's prompts |
-| `app/report.py` | Builds the Markdown/HTML minutes from the analysis |
-| `app/store.py` | Meeting records (Firestore on GCP, JSON files otherwise) |
-| `app/blobs.py` | Temporary storage for uploaded recordings |
-| `app/mailer.py` | Sends the minutes from the site's Gmail account |
-| `app/pdf.py` + `app/fonts/` | The branded PDF of the minutes (Arabic and English, RTL aware) |
-| `aws/setup.sh` + `aws/docker-compose.yml` | Deploy on a single EC2 server (Caddy + HTTPS) |
-| `deploy.sh` + `Dockerfile` | Alternative deploy on Google Cloud Run |
-| `colab_run.py` | Run the whole thing from a Colab notebook |
+| `web/` | الواجهة (تصميم «ديوان Meetly»): Next.js + GSAP + Lenis |
+| `web/app/page.js` | الصفحة الرئيسية بالمشاهد الستة |
+| `web/app/login`, `meetings`, `new`, `chat`, `privacy` | تسجيل الدخول، الأرشيف والمحضر، مجلس جديد، اسأل الكاتب، الخصوصية |
+| `web/lib/i18n.js` | كل النصوص عربي/إنجليزي |
+| `web/app/globals.css`, `landing.css`, `app.css` | التصميم (الألوان والخطوط والملمس) |
+| `web/out/` | **الموقع جاهز** بعد البناء: هاد اللي بيعرضه FastAPI |
+| `app/main.py` | الباك إند: تسجيل الدخول وكل الـ API، وبيعرض صفحات `web/out` |
+| `app/worker.py` | معالجة الاجتماع بالخلفية |
+| `app/ai.py` | Gemini للتفريغ و Luna للمحضر والأسئلة |
+| `app/index.py` | فهرس البحث عبر كل الاجتماعات (تقطيع + embeddings + بحث هجين) |
+| `app/backfill.py` | يفهرس الاجتماعات القديمة: `python -m app.backfill` |
+| `app/store.py` | حفظ الاجتماعات (Firestore على Google، أو ملفات على جهازك) |
+| `app/blobs.py` | تخزين الفيديوهات المرفوعة مؤقتاً |
+| `app/mailer.py` | إرسال المحضر PDF بالإيميل باسم Meetly |
+| `app/pdf.py` + `app/fonts/` | ملف PDF للمحضر بهوية Meetly (عربي وإنجليزي) |
+| `deploy.sh` + `Dockerfile` | النشر على Google Cloud (الـ Dockerfile بيبني الواجهة لحاله) |
+| `colab_run.py` | تشغيل الموقع على Colab |
 
-The front end is committed pre-built in `web/out`, so **no Node is needed to run the project**.
-Only rebuild it if you change anything under `web/`:
+### الواجهة جاهزة ومبنية
+فولدر `web/out` جاهز بالـ zip، فـ **Colab ما بيحتاج Node**. بس إذا عدّلت على التصميم بـ `web/`، لازم تعيد البناء مرة:
 
 ```bash
 cd web
-npm install      # first time only
-npm run build    # writes the new site into web/out
+npm install      # أول مرة بس
+npm run build    # بيكتب الموقع الجديد بـ web/out
 ```
+
+على Colab بتقدر تعملها بخلية: `!cd web && npm install && npm run build`
+
 
 ---
 
-## Cross-meeting search
+## البحث عبر كل الاجتماعات
 
-The chat has two modes, and they work differently **on purpose**.
+في الشات وضعين، وكل واحد بيشتغل بطريقة مختلفة **عن قصد**:
 
-| Mode | How the answer is built |
+| الوضع | كيف بيجيب الجواب |
 |---|---|
-| One meeting | The whole transcript goes into the context. Nothing beats seeing all of it. |
-| All meetings | **Every** meeting's minutes + the passages search returned for this question. |
+| اجتماع واحد | الـ transcript كامل بيروح للموديل. ما في أدق من هيك، فما في داعي لأي بحث. |
+| «كل الاجتماعات» | محضر **كل** اجتماع + المقاطع اللي البحث رجّعها للسؤال الحالي. |
 
-### Why not retrieval for a single meeting too?
+### ليش مش RAG على الاجتماع الواحد كمان؟
 
-Because it would make it worse. An hour of speech is roughly 13k tokens and fits in the context
-whole. Retrieval returns a handful of passages and discards the rest, so questions like
-"summarize this meeting" or "list every decision" come back incomplete — and nobody can tell.
-Retrieval earns its place when the data is genuinely larger than the context window, which here
-only happens once you put all the meetings together.
+لأنه بيضر. ساعة اجتماع ≈ 13 ألف token، وبتدخل كاملة بالـ context. الـ retrieval بيرجّع مقاطع
+وبيرمي الباقي، فأسئلة زي «لخّصلي الاجتماع» أو «شو كل القرارات» بتطلع ناقصة. الـ RAG بينفع لما
+البيانات أكبر من الـ context — وهاد بيصير بس لما تجمع كل الاجتماعات مع بعض.
 
-That rule is enforced in code, not left to judgement: before searching, the chat adds up every
-transcript, and while the total is under `SEARCH_MIN_CHARS` (~12 one-hour meetings) it packs them
-all and skips retrieval entirely. Search switches itself on when the meetings outgrow the context,
-and not before — so a new account never pays accuracy for a feature it does not need yet.
+وهاي القاعدة مطبّقة بالكود مش متروكة للتقدير: قبل البحث، الشات بيجمع حجم كل الـ transcripts، وطول ما
+المجموع أقل من `SEARCH_MIN_CHARS` (حوالي 12 اجتماع ساعة) بيحشيهم كلهم وما بيبحث أصلاً. البحث بيشتغل
+لما الاجتماعات تكبر عن الـ context، ولا قبل — فحساب جديد ما بيدفع دقة مقابل ميزة لسا ما بيحتاجها.
 
-### Why every meeting's minutes still go in whole
+### وليش محضر كل اجتماع بيضل يروح كامل؟
 
-This is the part plain RAG gets wrong. A sweeping question ("what changed over time?") has an
-answer spread across all the meetings, and top-k retrieval cannot assemble it. So the minutes
-(small) are always all present and give the model the complete picture, while the passages (large)
-arrive through search and give it the speakers' verbatim words with timestamps.
+هاي النقطة اللي الـ RAG العادي بيغلط فيها. السؤال الشمولي («شو تغيّر عبر الوقت؟») جوابه موزّع على
+كل الاجتماعات، والـ retrieval ما بيجيبه. فالمحاضر (صغيرة) بتضل كلها موجودة وبتعطي الموديل الصورة
+الكاملة، والمقاطع (كبيرة) بتجي بالبحث وبتعطيه كلام المتحدثين الحرفي مع الـ timestamps.
 
-A meeting that search did not match is labelled as such, and so is any meeting not yet indexed, so
-the model says what it cannot see instead of concluding a topic was never discussed.
+### شو في جوا الفهرس
 
-### Inside the index
+ملف SQLite واحد بـ `DATA_DIR/index.db`، جنب الاجتماعات، فبينسخ احتياطياً معها:
 
-One SQLite file at `DATA_DIR/index.db`, next to the meetings, so it is backed up with them.
+- **التقطيع** على حدود المتحدثين — الـ transcript أصلاً فيه `[HH:MM:SS] الاسم:`، فكل مقطع بيعرف
+  وقته ومين حكى فيه وأي قسم من `analysis.sections` هو فيه. ما في قطع بنص جملة.
+- **والمونولوج كمان** — العرض أو التدريب ممكن يكون شخص واحد بيحكي ساعة، بدون أي حد أقطع عليه. هدول
+  بينقسموا على حدود الجمل، والوقت بينحسب بالتوزيع على طول الدور وبينعلّم إنه تقريبي، فالبوت بيقول
+  «حوالي 00:12:00» بدل ما يستشهد بوقت هو مش متأكد منه.
+- **بحث هجين**: embeddings للمعنى + FTS5 (مدمج بـ SQLite) للأسماء والأرقام والمصطلحات الحرفية،
+  والنتيجتين بتتدمجوا بـ Reciprocal Rank Fusion. الـ embeddings لحالها ضعيفة بالأسماء والأرقام.
+- **توسيع السياق**: كل نتيجة بتجي مع المقطع اللي قبلها واللي بعدها — الجواب كثير مرات بالسطر التالي.
+- **التشابه** بالضرب المباشر بـ numpy، مش ANN index. يعني exact مش approximate: 50 ألف مقطع
+  (~110 ساعة اجتماعات) = **25 مللي ثانية** للبحث. ANN بهاد الحجم بيضيف تعقيد بدون فايدة.
+  لو وصلت مليون مقطع، هون بتفكر بـ `sqlite-vec` أو pgvector.
 
-- **Chunking on speaker boundaries.** The transcriber already emits `[HH:MM:SS] Name:`, so every
-  passage knows its timestamp, who spoke in it, and which section of `analysis.sections` it falls
-  in. Nothing is cut mid-sentence.
-- **Monologues too.** A demo, a presentation or a training session can be one speaker for an hour,
-  with no boundary to cut on. Those turns are split on sentence boundaries instead, with their
-  times interpolated across the turn and marked approximate, so the chatbot says "around 00:12:00"
-  rather than citing a time it does not actually know.
-- **Hybrid search.** Embeddings for meaning, plus FTS5 (built into SQLite) for names, numbers and
-  exact terms, merged with Reciprocal Rank Fusion. Embeddings alone are weak at proper nouns and
-  figures — which is most of what people ask about a meeting.
-- **Context widening.** Each hit is returned with its neighbouring passages; the answer is often in
-  the next turn.
-- **Exact similarity, no ANN index.** A brute-force dot product in numpy over the candidate
-  meetings' vectors: 50k passages (~110 hours of meetings) searches in **25 ms**. An approximate
-  index at this scale would add moving parts and lose precision for nothing. Past roughly a million
-  passages, reach for `sqlite-vec` or pgvector.
+### التشغيل
 
-Measured on 12 one-hour meetings, for the same question: packing every transcript was ~130k tokens
-per message; minutes + retrieved passages is ~20k. The gap widens with every meeting added,
-because the old path grows with transcript size and this one grows only with the minutes.
-
-### Running it
-
-New meetings are indexed automatically at the end of processing. For meetings that predate the
-feature, on the AWS server:
+الاجتماعات الجديدة بتنفهرس لحالها بآخر المعالجة. للاجتماعات اللي صارت قبل الميزة، على سيرفر AWS:
 
 ```bash
 cd ~/meetly
 C="sudo docker compose -f $PWD/aws/docker-compose.yml"
 
-$C exec app python -m app.backfill --dry-run   # report what would happen, spend nothing
-$C exec app python -m app.backfill             # index them
-$C exec app python -m app.backfill --rebuild   # after changing EMBED_MODEL
+$C exec app python -m app.backfill --dry-run   # شوف شو رح يصير بدون تنفيذ
+$C exec app python -m app.backfill             # الفهرسة
+$C exec app python -m app.backfill --rebuild   # بعد تغيير EMBED_MODEL
 ```
 
-Locally or on Colab, without Docker: `python -m app.backfill`
+على Colab أو محلياً (الكود شغال بنفس البايثون، بدون Docker):
 
-| Variable | Default | What it does |
+```bash
+python -m app.backfill
+```
+
+> بعد ما تحدّث الملفات على السيرفر، أعد البناء بـ `bash aws/setup.sh` — مش بـ `docker compose up`
+> مباشرة، لأن `setup.sh` هو اللي بيضبط `SITE_HOST` و `MEETLY_DATA`.
+
+| المتغيّر | الافتراضي | شو بيعمل |
 |---|---|---|
-| `EMBED_MODEL` | `text-embedding-3-small` | Change it and you must `--rebuild`: vectors from two models are not comparable |
-| `RETRIEVE_K` | `14` | Passages sent to the model per question |
-| `SEARCH_ENABLED` | `1` | `0` reverts the chat to packing transcripts |
-| `SEARCH_MIN_CHARS` | `500000` | Total transcript below which search stays off and everything is packed |
+| `EMBED_MODEL` | `text-embedding-3-small` | لو غيّرته لازم `--rebuild` (الـ vectors مش قابلة للمقارنة) |
+| `RETRIEVE_K` | `14` | عدد المقاطع اللي بتروح للموديل بكل سؤال |
+| `SEARCH_ENABLED` | `1` | `0` بيرجّع الشات للطريقة القديمة |
+| `SEARCH_MIN_CHARS` | `500000` | تحت هاد الحجم من الـ transcripts، البحث بينطفي وبينحشى كل شي |
 
-### If the index breaks
+### لو الفهرس وقع
 
-Indexing is the last step of processing and sits in a `try/except` of its own. A meeting that was
-transcribed, summarized and emailed is a finished meeting, even if indexing failed. The
-"all meetings" chat falls back to the old packing by itself, and a later retry or
-`python -m app.backfill` picks the meeting up.
-
----
-
-## Deploy on AWS (one EC2 server)
-
-This is how [meetly.cyou](https://meetly.cyou) runs: one small Ubuntu 24.04 instance, Docker
-Compose, and Caddy terminating HTTPS automatically.
-
-```bash
-git clone https://github.com/howxyz/MEETLY.git meetly
-cd meetly
-bash aws/setup.sh
-```
-
-`aws/setup.sh` installs Docker, adds swap, asks once for the keys below and saves them to
-`aws/.env` (mode 600, git-ignored), then builds and starts everything. It is safe to re-run: it
-keeps your keys and data and just rebuilds.
-
-It asks for: `GEMINI_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`,
-`SMTP_USER`, `SMTP_PASSWORD`.
-
-Then add the printed callback URL in Google Cloud → Credentials → your OAuth client →
-**Authorized redirect URIs**: `https://your-host/auth/callback`
-
-To use your own domain, point its DNS at the instance and set `SITE_HOST=your-domain` in
-`aws/.env` before re-running the script.
-
-Meetings live in `/opt/meetly/data` on the host, mounted into the container at `/data`.
-
-**Updating:**
-
-```bash
-cd ~/meetly
-git pull
-bash aws/setup.sh
-```
-
-Use `setup.sh` rather than `docker compose up` directly — it is what sets `SITE_HOST` and
-`MEETLY_DATA`.
-
-```bash
-# logs
-sudo docker compose -f ~/meetly/aws/docker-compose.yml logs -f app
-```
+الفهرسة آخر خطوة بالمعالجة، وجوا `try/except` لحالها. يعني اجتماع تم تفريغه وتحضير محضره
+وإرسال إيميله = اجتماع خلص، حتى لو الفهرسة فشلت. ووضع «كل الاجتماعات» بيرجع تلقائياً للطريقة
+القديمة (حشو المحاضر والـ transcripts)، وبيقول للموديل أي اجتماعات مش مفهرسة عشان ما ينفي
+معلومة هو ما شافها.
 
 ---
 
-## Try it on Colab first
+## 1) جرّبه على Colab أول
 
 ```python
 from google.colab import drive
@@ -198,86 +138,91 @@ drive.mount('/content/drive')
 %run colab_run.py
 ```
 
-It asks for the keys and prints a URL. Open it and sign in with any email — that is dev-login mode.
+بيسألك عن المفاتيح، وبيطبعلك رابط. افتحه وسجل دخول بأي إيميل (هاد وضع تجربة).
 
-- To see it as an invited attendee, open the URL in a private window and sign in as one of them.
-- Uploads from the device are capped around 100 MB on Colab (a tunnel limit). Use a Drive link for
-  large recordings. No such cap on AWS or Cloud Run.
-- Meetings are saved in `data/` inside the project. Delete that folder to start clean.
+- لتجرب إنك "مدعو"، افتح الرابط بنافذة خفية وسجل بإيميل واحد من الحضور.
+- الرفع من الجهاز على Colab محدود بـ 100MB تقريباً (حد الرابط المؤقت). للفيديوهات الكبيرة استخدم رابط Drive.
+  على Google Cloud ما في هالحد.
 
-### Real Google sign-in from Colab
+### 1-ب) خلّي الناس يجربوه من Colab بتسجيل Google حقيقي
 
-Google needs a stable redirect URL, and the Cloudflare tunnel changes every run, so use a free
-ngrok domain:
+رابط Cloudflare بيتغير كل مرة، و Google بدها رابط ثابت. فبنستخدم رابط ngrok الثابت (مجاني):
 
-1. Sign up at [ngrok.com](https://ngrok.com). Copy your token from **Your Authtoken** and claim the
-   free domain from **Domains** (e.g. `abc-xyz.ngrok-free.app`).
-2. In [console.cloud.google.com](https://console.cloud.google.com) → **Google Auth Platform**:
-   - **Branding**: app name and your email.
-   - **Audience**: **External** → **Publish app**.
-   - **Clients** → **Create client** → **Web application** → **Authorized redirect URIs**:
-     `https://your-domain.ngrok-free.app/auth/callback`
-3. In Colab, under the 🔑 Secrets icon, add four secrets with **Notebook access** on:
-   `NGROK_AUTHTOKEN`, `NGROK_DOMAIN`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`
-4. Run `%run colab_run.py`. The URL is now stable and anyone can sign in with Google.
+1. اعمل حساب على [ngrok.com](https://ngrok.com). من **Your Authtoken** انسخ الـ token، ومن **Domains** خذ الدومين المجاني (مثل `abc-xyz.ngrok-free.app`).
+2. على [console.cloud.google.com](https://console.cloud.google.com) ← **Google Auth Platform**:
+   - **Branding**: اسم التطبيق وإيميلك.
+   - **Audience**: **External** ← **Publish app**.
+   - **Clients** ← **Create client** ← **Web application** ← **Authorized redirect URIs**: `https://الدومين-تبعك.ngrok-free.app/auth/callback`
+3. بـ Colab، من أيقونة المفتاح 🔑 (Secrets) ضيف 4 أسرار وفعّل لكل واحد **Notebook access**:
+   `NGROK_AUTHTOKEN` ، `NGROK_DOMAIN` ، `GOOGLE_CLIENT_ID` ، `GOOGLE_CLIENT_SECRET`
+4. شغّل `%run colab_run.py`. بيطلعلك الرابط الثابت، وأي حد بيقدر يعمل حساب بـ Google.
 
-The site stays up only while the Colab cell is running.
+الموقع بيضل شغال طول ما خلية Colab شغالة. للتشغيل الدائم: الخطوة 3 (Google Cloud).
 
----
+> الاجتماعات بتنحفظ بفولدر `data` جوا المشروع. إذا بدك تبلّش من الصفر (بدون اجتماعات التجربة)، احذف فولدر `data`.
 
-## The site's email account (once)
+### 1-ج) ملف الـ PDF للمحضر
 
-1. Create a Gmail account for the site, e.g. `meetingminutes.app@gmail.com`.
-2. Turn on **2-Step Verification**: myaccount.google.com → Security.
-3. Create an App Password at myaccount.google.com/apppasswords — 16 letters.
-4. Those two are `SMTP_USER` and `SMTP_PASSWORD`.
+الموقع بيعمل ملف PDF للمحضر لحاله بهوية Meetly (أسود وأحمر مع الشعار)، بدون Google Docs وبدون أي ربط إضافي.
+بيوصل مرفق بالإيميل لكل الحضور، وبينزل من زر **PDF** بصفحة الاجتماع. إذا الاجتماع بالعربي، الملف بيطلع من اليمين لليسار.
 
-Attendees receive the minutes from **Meetly**, with the organizer's name and address in the body,
-and replies go to the organizer. Gmail allows roughly 500 emails a day; past that, move to an email
-service on a dedicated domain.
-
-### The PDF of the minutes
-
-Meetly builds the PDF itself, in its own brand (black and red with the logo) — no Google Docs and
-no extra integration. It is attached to the email and downloadable from the meeting page. Arabic
-meetings produce a right-to-left document.
-
-### Chatbot questions in the email
-
-The email carries ready-made questions about that meeting. Clicking one signs the attendee in
-(Google suggests the same address the minutes were sent to) and lands them in the chat with the
-question already asked.
+### أسئلة الشات بوت بالإيميل
+بالإيميل في أسئلة جاهزة من نفس الاجتماع. لما الشخص يكبس سؤال، بيسجل دخول (Google بيقترح نفس الإيميل اللي وصله المحضر)،
+وبيرجع مباشرة على الشات بوت والسؤال بينسأل لحاله.
 
 ---
 
-## Deploy on Google Cloud Run (alternative)
+## 2) حضّر إيميل الموقع (مرة وحدة)
 
-Requires a project with billing enabled on [console.cloud.google.com](https://console.cloud.google.com).
+1. اعمل حساب Gmail جديد للموقع، مثلاً `meetingminutes.app@gmail.com`.
+2. فعّل **2-Step Verification** عليه: myaccount.google.com ← Security.
+3. روح على myaccount.google.com/apppasswords واعمل App Password، رح يطلعلك 16 حرف.
+4. هدول بيكونوا `SMTP_USER` (الإيميل) و `SMTP_PASSWORD` (الـ 16 حرف).
 
-1. Open [Cloud Shell](https://shell.cloud.google.com) — a terminal in the browser, nothing to install.
-2. Upload the project (⋮ → Upload), then:
+الإيميل بيوصل للحضور باسم **Meetly**، وجواته مكتوب "From" اسم وإيميل الشخص اللي رفع الاجتماع.
+ولما حدا يرد، الرد بيروح لإيميل الشخص نفسه.
+
+Gmail بيسمح بحوالي 500 إيميل باليوم. لما يكبر الموقع، بنحوّل لخدمة إيميل بدومين خاص.
+
+---
+
+## 3) انشره على Google Cloud
+
+**قبل:** لازم يكون عندك مشروع على [console.cloud.google.com](https://console.cloud.google.com) والـ Billing مفعّل
+(اكبس **Start free** بالشريط فوق: $300 رصيد مجاني، وما بيسحب من البطاقة إلا إذا وافقت).
+(في رصيد مجاني للحسابات الجديدة، والاستخدام الخفيف غالباً ضمن الحدود المجانية.)
+
+1. افتح [Cloud Shell](https://shell.cloud.google.com): هو terminal بالمتصفح، ما بتحتاج تنزّل إشي.
+2. ارفع ملف `meetly-diwan.zip` (من القائمة ⋮ ← Upload)، وبعدين:
    ```bash
-   unzip meetly.zip && cd meeting-web
-   gcloud config set project YOUR_PROJECT
+   unzip meetly-diwan.zip && cd meeting-web
+   gcloud config set project اسم-مشروعك
    cp deploy.env.example deploy.env
-   nano deploy.env        # fill in the keys, then Ctrl+O, Enter, Ctrl+X
+   nano deploy.env        # عبّي المفاتيح، وبعدين Ctrl+O ثم Enter ثم Ctrl+X
    bash deploy.sh
    ```
-3. It prints the site URL.
+3. بالآخر بيطبعلك **رابط الموقع**.
 
-Then set up the OAuth client as described above, copy **Client ID** and **Client secret** into
-`deploy.env`, and run `bash deploy.sh` again. Long recordings run as a Cloud Run Job so they are
-never cut off by a request timeout.
+### تسجيل الدخول بـ Google (بعد أول نشر)
 
-To update: change the code or `deploy.env` and run `bash deploy.sh` again.
+1. افتح console.cloud.google.com ← **Google Auth Platform**:
+   - **Branding**: اسم التطبيق وإيميلك.
+   - **Audience**: اختار **External**.
+   - **Audience** ← اكبس **Publish app** (بنطلب الاسم والإيميل بس، فما بيحتاج مراجعة من Google).
+   - **Clients** ← **Create client** ← **Web application**.
+     - **Authorized redirect URI**: الرابط اللي طبعه السكربت، مثلاً `https://meeting-app-xxxx.run.app/auth/callback`
+2. انسخ **Client ID** و **Client secret** على `deploy.env`.
+3. شغّل `bash deploy.sh` مرة ثانية.
+
+
+### تحديث الموقع بعدين
+أي تعديل على الكود أو على `deploy.env`: ارفع الملفات الجديدة وشغّل `bash deploy.sh`.
 
 ---
 
-## Limits and safety
+## الحدود والأمان
 
-- Per user: `MAX_MEETINGS_PER_DAY` meetings a day, each recording up to `MAX_VIDEO_MINUTES` minutes.
-- People see only their own meetings and the ones they were invited to.
-- Recordings are deleted once processed (and after 3 days at most if processing failed).
-- Transcription retries on rate limits and server errors instead of giving up, and re-runs any part
-  whose timestamps came back broken.
-- `aws/.env` and `deploy.env` hold your secrets. Both are git-ignored. Never upload them anywhere.
+- كل مستخدم: لحد `MAX_MEETINGS_PER_DAY` اجتماع باليوم، وكل فيديو لحد `MAX_VIDEO_MINUTES` دقيقة.
+- كل واحد بيشوف اجتماعاته واللي انعزم عليها بس.
+- الفيديوهات بتنحذف بعد ما تتعالج (وبعد 3 أيام كحد أقصى لو فشلت).
+- `deploy.env` فيه أسرارك. لا ترفعه على GitHub ولا تشاركه.
