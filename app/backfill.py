@@ -39,7 +39,8 @@ def main(argv):
         for mid in sorted(missing):
             print(f"⚠️  {mid}: not found, not finished, or has no transcript")
 
-    done = set() if rebuild else index.indexed_ids()
+    # meetings indexed before meeting routing existed have no summary vector yet: index them again
+    done = set() if rebuild else index.indexed_ids() - index.ids_without_card()
     todo = [m for m in meetings if m["id"] not in done]
     skipped = len(meetings) - len(todo)
 

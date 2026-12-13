@@ -35,6 +35,25 @@ SEARCH_ENABLED = _get("SEARCH_ENABLED", "1") != "0"  # "0" falls back to packing
 # Below this much transcript, packing everything is both affordable and strictly more accurate,
 # so search stays out of the way. ~500k chars is roughly 10 one-hour meetings.
 SEARCH_MIN_CHARS = int(_get("SEARCH_MIN_CHARS", "500000"))
+# Meeting routing: each meeting's summary is embedded too, and passages from the meetings closest to
+# the question get a third vote in the fusion. OFF by default: on QMSum (val) it did not help -
+# alone it lowered Hit@1 (36.3% -> 30.8-33.8%), and with the reranker it changed nothing (MRR
+# 0.508 vs 0.510). Summaries of similar meetings look alike, so they do not tell them apart.
+# Meeting cards are still stored at indexing time, so it can be re-tested without re-indexing.
+MEETING_ROUTING = _get("MEETING_ROUTING", "0") != "0"
+MEETING_WEIGHT = float(_get("MEETING_WEIGHT", "1.0"))  # weight of that vote in Reciprocal Rank Fusion
+# Reranker: re-scores the best fused passages by reading question + passage together.
+#   none   - off (default)
+#   local  - a cross-encoder on this machine (pip install -r requirements-rerank.txt; a GPU helps)
+#   cohere - Cohere's hosted Rerank API (needs COHERE_API_KEY)
+RERANKER = _get("RERANKER", "none").lower()
+RERANK_MODEL = _get("RERANK_MODEL", "BAAI/bge-reranker-v2-m3" if RERANKER != "cohere" else "rerank-v3.5")
+RERANK_CANDIDATES = int(_get("RERANK_CANDIDATES", "40"))   # fused passages handed to the reranker
+COHERE_API_KEY = lambda: _get("COHERE_API_KEY")
+# Follow-up questions ("and what did he decide about it?") are rewritten into a standalone question
+# before searching, using the conversation so far.
+CONDENSE_QUERY = _get("CONDENSE_QUERY", "1") != "0"
+CONDENSE_MODEL = _get("CONDENSE_MODEL", CHAT_MODEL)
 
 # --- Website ---
 APP_URL = _get("APP_URL", "http://localhost:8000").rstrip("/")   # public address of the site

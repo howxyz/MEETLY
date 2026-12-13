@@ -336,6 +336,39 @@ RULES
 """
 
 
+CONDENSE_PROMPT = """You rewrite the user's LAST message into ONE standalone search question.
+Use the earlier conversation only to fill in what the last message leaves implicit: who "he"/"she"
+is, what "it"/"that" refers to, which meeting or topic is meant. Keep names, numbers and dates
+exactly. Do not answer the question and do not add anything the user did not ask about.
+Write it in the same language as the last message. Reply with the question only."""
+
+
+def condense_question(messages: List[Dict[str, str]]) -> str:
+    """The text to SEARCH with. A follow-up like "and what did he decide about it?" finds nothing on
+    its own, so it is rewritten from the conversation into a standalone question first.
+
+    Only the search uses this; the chat model still sees the user's own words. A first question is
+    returned as is (no model call), and any failure falls back to the raw last message.
+    """
+    users = [m for m in messages if m.get("role") == "user"]
+    last = users[-1]["content"] if users else ""
+    if not config.CONDENSE_QUERY or len(users) < 2 or not last.strip():
+        return last
+    history = []
+    for m in messages[-7:-1]:                       # the last few turns are enough context
+        history.append(f"{m['role'].upper()}: {m['content'][:1500]}")
+    try:
+        r = _openai().responses.create(
+            model=config.CONDENSE_MODEL, instructions=CONDENSE_PROMPT,
+            input="CONVERSATION:\n" + "\n\n".join(history) + f"\n\nLAST MESSAGE:\n{last}",
+        )
+        q = (r.output_text or "").strip()
+        return q if 0 < len(q) <= 1000 else last
+    except Exception as e:
+        print(f"⚠️ could not rewrite the follow-up question, searching with it as is: {e}", flush=True)
+        return last
+
+
 def _passage_block(row) -> str:
     approx = "~" if (row["approx"] if "approx" in row.keys() else 0) else ""
     head = f"[{approx}{row['start_ts']}-{approx}{row['end_ts']}]"
@@ -346,7 +379,8 @@ def _passage_block(row) -> str:
     return f"{head}\n{row['text']}"
 
 
-def build_search_prompt(meetings: List[dict], question: str) -> Optional[str]:
+def build_search_prompt(meetings: List[dict], question: str,
+                        messages: Optional[List[Dict[str, str]]] = None) -> Optional[str]:
     """The "all meetings" prompt built from retrieval instead of whole transcripts.
 
     Every meeting still contributes its summary, so sweeping questions ("what changed over time",
@@ -372,7 +406,10 @@ def build_search_prompt(meetings: List[dict], question: str) -> Optional[str]:
     if not indexed.intersection(ids):     # nothing indexed yet - let the old path handle it
         return None
 
-    rows = index.search(question, [i for i in ids if i in indexed])
+    # a follow-up ("and what did he decide?") is searched as a standalone question; only now, once
+    # search is really going to run, so short histories never pay for the extra model call
+    query = condense_question(messages) if messages else question
+    rows = index.search(query, [i for i in ids if i in indexed])
     by_meeting: Dict[str, list] = {}
     for r in rows:
         by_meeting.setdefault(r["meeting_id"], []).append(r)

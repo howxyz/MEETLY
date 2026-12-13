@@ -400,7 +400,7 @@ async def chat(body: ChatRequest, user=Depends(current_user)):
     if body.meeting_id == "all":
         question = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
         try:
-            system = ai.build_search_prompt(meetings, question)
+            system = ai.build_search_prompt(meetings, question, messages)
         except Exception as e:
             print(f"⚠️ search failed, falling back to full transcripts: {type(e).__name__}: {e}", flush=True)
     if system is None:

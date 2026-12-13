@@ -18,9 +18,11 @@ One SQLite file on the same data volume as the meetings (DATA_DIR/index.db):
   - chunks      : the passages plus their meeting, speaker, timestamp and section
   - chunks_fts  : FTS5 full-text index (built into SQLite) for names, numbers and exact terms
   - vectors     : the embedding of each chunk, float32, L2-normalized
+  - meeting_vectors : the embedding of each meeting's "card" (title + summary), for meeting routing
 
-Search is hybrid: semantic (embeddings) + keyword (FTS5), merged with Reciprocal Rank Fusion, then
-each hit is widened with its neighbouring passages. Similarity is an exact brute-force dot product
+Search is hybrid: semantic (embeddings) + keyword (FTS5) + meeting routing (which meetings' summaries
+are closest to the question), merged with Reciprocal Rank Fusion, optionally re-scored by a reranker,
+then each hit is widened with its neighbouring passages. Similarity is an exact brute-force dot product
 over the candidate meetings' vectors - at this scale (tens of thousands of chunks) that is a few
 milliseconds and avoids an approximate-nearest-neighbour index that would only add moving parts.
 """
@@ -236,6 +238,39 @@ def embed_text(meeting: dict, chunk: dict) -> str:
     return "\n".join(bits) + "\n\n" + chunk["text"]
 
 
+CARD_MAX_CHARS = 6000     # a meeting's card: enough for the summary, well inside the embedding limit
+
+
+def meeting_card(meeting: dict) -> str:
+    """What a whole meeting is about, for meeting routing: title, date, summary, agenda, sections.
+
+    Built from the structured analysis when there is one (it is cleaner than the rendered markdown),
+    otherwise from summary_md. Empty when the meeting has neither, and then it simply gets no vote.
+    """
+    a = meeting.get("analysis") or {}
+    title = meeting.get("title") or a.get("title") or ""
+    date = meeting.get("date") or (meeting.get("created_at") or "")[:10]
+    parts = [f'Meeting: "{title}" ({date})']
+    if a:
+        if a.get("meeting_purpose"):
+            parts.append(f"Purpose: {a['meeting_purpose']}")
+        if a.get("executive_summary"):
+            parts.append(f"Summary: {a['executive_summary']}")
+        if a.get("agenda"):
+            parts.append("Topics: " + "; ".join(a["agenda"]))
+        titles = [s.get("section_title") for s in a.get("sections") or [] if s.get("section_title")]
+        if titles:
+            parts.append("Sections: " + "; ".join(titles))
+        names = [p.get("name") for p in a.get("participants") or [] if isinstance(p, dict) and p.get("name")]
+        if names:
+            parts.append("Participants: " + ", ".join(names))
+    elif (meeting.get("summary_md") or "").strip():
+        parts.append(meeting["summary_md"].strip())
+    else:
+        return ""
+    return "\n".join(parts)[:CARD_MAX_CHARS]
+
+
 # ============================================================
 # Embeddings
 # ============================================================
@@ -286,6 +321,11 @@ CREATE TABLE IF NOT EXISTS vectors (
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts
     USING fts5(text, speakers, section_title, tokenize='unicode61 remove_diacritics 2');
 
+CREATE TABLE IF NOT EXISTS meeting_vectors (
+    meeting_id TEXT PRIMARY KEY,
+    embedding  BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS indexed_meetings (
     meeting_id TEXT PRIMARY KEY,
     chunks     INTEGER,
@@ -334,6 +374,7 @@ def remove_meeting(meeting_id: str, con: Optional[sqlite3.Connection] = None):
             con.execute(f"DELETE FROM chunks_fts WHERE rowid IN ({marks})", ids)
             con.execute(f"DELETE FROM vectors WHERE chunk_id IN ({marks})", ids)
             con.execute("DELETE FROM chunks WHERE meeting_id=?", (meeting_id,))
+        con.execute("DELETE FROM meeting_vectors WHERE meeting_id=?", (meeting_id,))
         con.execute("DELETE FROM indexed_meetings WHERE meeting_id=?", (meeting_id,))
         con.commit()
     finally:
@@ -354,7 +395,9 @@ def index_meeting(meeting_id: str, meeting: Optional[dict] = None, log=lambda s:
         return 0
 
     log(f"🔎 Indexing {len(chunks)} passages for search...")
-    vectors = embed([embed_text(m, c) for c in chunks])
+    card = meeting_card(m)
+    vectors = embed([embed_text(m, c) for c in chunks] + ([card] if card else []))
+    card_vec = vectors.pop() if card else None
 
     con = connect()
     try:
@@ -371,6 +414,9 @@ def index_meeting(meeting_id: str, meeting: Optional[dict] = None, log=lambda s:
             con.execute("INSERT INTO vectors (chunk_id, embedding) VALUES (?,?)", (rid, vec))
             con.execute("INSERT INTO chunks_fts (rowid, text, speakers, section_title) VALUES (?,?,?,?)",
                         (rid, c["text"], c["speakers"], c["section_title"]))
+        if card_vec is not None:
+            con.execute("INSERT OR REPLACE INTO meeting_vectors (meeting_id, embedding) VALUES (?,?)",
+                        (meeting_id, card_vec))
         con.execute("INSERT OR REPLACE INTO indexed_meetings (meeting_id, chunks, model, updated_at)"
                     " VALUES (?,?,?,datetime('now'))", (meeting_id, len(chunks), config.EMBED_MODEL))
         con.commit()
@@ -391,25 +437,94 @@ def indexed_ids() -> set:
         con.close()
 
 
+def ids_without_card() -> set:
+    """Meetings indexed before meeting routing existed: they need one `python -m app.backfill`."""
+    try:
+        con = connect()
+    except Exception:
+        return set()
+    try:
+        return {r[0] for r in con.execute(
+            "SELECT meeting_id FROM indexed_meetings WHERE meeting_id NOT IN (SELECT meeting_id FROM meeting_vectors)")}
+    finally:
+        con.close()
+
+
 # ============================================================
 # Hybrid search
 # ============================================================
 
-def _fts_query(question: str) -> str:
-    """FTS5 needs a sanitized query: quote every word so punctuation can't break the syntax."""
+# Words that carry no meaning for keyword search. Questions about meetings are full of them ("what did
+# ... say about ..."), and every one of them matches thousands of passages. Kept short and generic on
+# purpose: this is a list of function words, not something tuned to a benchmark.
+_STOPWORDS = set("""
+a an the and or but if of to in on at by for with from about into over after before as is are was were
+be been being do does did done have has had what which who whom whose when where why how this that these
+those it its they them their there here than then so not no yes can could would should will shall may
+might must any some all each other such only own same very just also too i you he she we me him her us
+my your our his said say says tell told talk talked discuss discussed mention mentioned think thought
+anything something meeting meetings
+في من على عن الى إلى مع هل ما ماذا متى أين اين كيف لماذا ليش شو وش هو هي هم انا أنا انت أنت نحن هذا هذه
+ذلك تلك التي الذي الذين كان كانت يكون قال قالت حكى حكت عن بخصوص اجتماع الاجتماع
+""".split())
+
+
+def _speaker_names(con, meeting_ids: Sequence[str]) -> List[str]:
+    """Every speaker name in these meetings, longest first (so "Grad B" wins over "Grad")."""
+    marks = ",".join("?" * len(meeting_ids))
+    names = set()
+    for (row,) in con.execute(f"SELECT DISTINCT speakers FROM chunks WHERE meeting_id IN ({marks})",
+                              list(meeting_ids)):
+        names.update(n.strip() for n in (row or "").split(",") if n.strip())
+    return sorted(names, key=len, reverse=True)
+
+
+def _fts_query(question: str, speakers: Sequence[str] = ()) -> str:
+    """FTS5 query: quoted words, minus stopwords, plus each speaker named in the question as a phrase.
+
+    The old version dropped every one-letter word, so "What did Grad B say" searched for "Grad" alone
+    and matched every Grad in every meeting. A speaker named in the question is now searched as the
+    whole name ("Grad B"), and stopwords are dropped so they stop matching everything.
+    """
+    terms, rest = [], question
+    low = question.lower()
+    for name in speakers:
+        if len(name) >= 3 and re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", low):
+            words = _WORD.findall(name)
+            if words:
+                terms.append('"' + " ".join(words) + '"')
+                rest = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", " ", rest, flags=re.I)
+    for w in _WORD.findall(rest):
+        lw = w.lower()
+        if lw in _STOPWORDS or (len(w) == 1 and not w.isdigit()):
+            continue
+        terms.append(f'"{w}"')
+    if not terms:                      # a question made only of stopwords: fall back to the old query
+        return _fts_query_legacy(question)
+    return " OR ".join(list(dict.fromkeys(terms))[:24])
+
+
+def _fts_query_legacy(question: str) -> str:
+    """The original query builder, kept so the evaluation can compare against it."""
     words = [w for w in _WORD.findall(question) if len(w) > 1][:24]
     return " OR ".join(f'"{w}"' for w in words)
 
 
-def _rrf(ranked_lists: Iterable[List[int]]) -> Dict[int, float]:
+def _rrf(ranked_lists: Iterable[List[int]], weights: Optional[Sequence[float]] = None) -> Dict[int, float]:
     scores: Dict[int, float] = {}
-    for ranked in ranked_lists:
+    for i, ranked in enumerate(ranked_lists):
+        w = weights[i] if weights else 1.0
         for rank, cid in enumerate(ranked):
-            scores[cid] = scores.get(cid, 0.0) + 1.0 / (RRF_K + rank + 1)
+            scores[cid] = scores.get(cid, 0.0) + w / (RRF_K + rank + 1)
     return scores
 
 
-def _vector_ranking(con, question: str, meeting_ids: Sequence[str]) -> List[int]:
+def _question_vector(question: str):
+    import numpy as np
+    return np.frombuffer(embed([question])[0], dtype=np.float32)
+
+
+def _vector_ranking(con, question: str, meeting_ids: Sequence[str], qvec=None) -> List[int]:
     import numpy as np
 
     marks = ",".join("?" * len(meeting_ids))
@@ -419,7 +534,7 @@ def _vector_ranking(con, question: str, meeting_ids: Sequence[str]) -> List[int]
     if not rows:
         return []
 
-    q = np.frombuffer(embed([question])[0], dtype=np.float32)
+    q = qvec if qvec is not None else _question_vector(question)
     ids = np.array([r[0] for r in rows])
     mat = np.frombuffer(b"".join(r[1] for r in rows), dtype=np.float32).reshape(len(rows), -1)
     if mat.shape[1] != q.shape[0]:      # the index was built with a different embedding model
@@ -430,8 +545,8 @@ def _vector_ranking(con, question: str, meeting_ids: Sequence[str]) -> List[int]
     return [int(ids[i]) for i in top]
 
 
-def _keyword_ranking(con, question: str, meeting_ids: Sequence[str]) -> List[int]:
-    match = _fts_query(question)
+def _keyword_ranking(con, question: str, meeting_ids: Sequence[str], legacy: bool = False) -> List[int]:
+    match = _fts_query_legacy(question) if legacy else _fts_query(question, _speaker_names(con, meeting_ids))
     if not match:
         return []
     marks = ",".join("?" * len(meeting_ids))
@@ -440,6 +555,107 @@ def _keyword_ranking(con, question: str, meeting_ids: Sequence[str]) -> List[int
         f" WHERE chunks_fts MATCH ? AND c.meeting_id IN ({marks})"
         f" ORDER BY bm25(chunks_fts) LIMIT ?", [match, *meeting_ids, CANDIDATES]).fetchall()
     return [int(r[0]) for r in rows]
+
+
+def _meeting_ranking(con, qvec, meeting_ids: Sequence[str], candidates: Sequence[int]) -> List[int]:
+    """The candidate passages, ordered by how close THEIR MEETING's summary is to the question.
+
+    Passages inside one meeting keep the order they already had. This is the vote that tells two
+    meetings about the same subject apart: the passage text may look alike, the meetings' summaries
+    usually do not.
+    """
+    import numpy as np
+
+    if len(meeting_ids) < 2 or not candidates:
+        return []
+    marks = ",".join("?" * len(meeting_ids))
+    rows = con.execute(f"SELECT meeting_id, embedding FROM meeting_vectors WHERE meeting_id IN ({marks})",
+                       list(meeting_ids)).fetchall()
+    if len(rows) < 2:
+        return []
+    mat = np.frombuffer(b"".join(r[1] for r in rows), dtype=np.float32).reshape(len(rows), -1)
+    if mat.shape[1] != qvec.shape[0]:
+        return []
+    score = dict(zip((r[0] for r in rows), (mat @ qvec).tolist()))
+    cmarks = ",".join("?" * len(candidates))
+    owner = dict(con.execute(f"SELECT id, meeting_id FROM chunks WHERE id IN ({cmarks})", list(candidates)))
+    pos = {cid: i for i, cid in enumerate(candidates)}
+    ranked = [cid for cid in candidates if owner.get(cid) in score]
+    return sorted(ranked, key=lambda cid: (-score[owner[cid]], pos[cid]))
+
+
+# ---------------- reranker ----------------
+
+_cross_encoder = None
+
+
+def _rerank_text(row) -> str:
+    head = f'Meeting: "{row["title"] or ""}"'
+    if row["section_title"]:
+        head += f" | Section: {row['section_title']}"
+    return head + "\n" + row["text"]
+
+
+def _rerank(question: str, rows: List[sqlite3.Row], kind: Optional[str] = None) -> List[int]:
+    """Re-order passages by reading the question and each passage together (a cross-encoder).
+
+    Embeddings and BM25 score the question and the passage separately; a reranker sees both at once,
+    so it can tell "mentions the budget" from "answers what was decided about the budget".
+    """
+    global _cross_encoder
+    kind = kind or config.RERANKER
+    if not rows:
+        return []
+    docs = [_rerank_text(r) for r in rows]
+    if kind == "local":
+        if _cross_encoder is None:
+            from sentence_transformers import CrossEncoder
+            _cross_encoder = CrossEncoder(config.RERANK_MODEL, max_length=512)
+        scores = _cross_encoder.predict([(question, d) for d in docs], batch_size=16)
+        order = sorted(range(len(rows)), key=lambda i: -float(scores[i]))
+    elif kind == "cohere":
+        import httpx
+        r = httpx.post("https://api.cohere.com/v2/rerank", timeout=30,
+                       headers={"Authorization": f"Bearer {config.COHERE_API_KEY()}"},
+                       json={"model": config.RERANK_MODEL, "query": question, "documents": docs})
+        r.raise_for_status()
+        order = [item["index"] for item in r.json()["results"]]
+    else:
+        return [r["id"] for r in rows]
+    return [rows[i]["id"] for i in order]
+
+
+# ---------------- putting it together ----------------
+
+def ranked_ids(con, question: str, meeting_ids: Sequence[str], *, legacy_keywords: bool = False,
+               routing: Optional[bool] = None, reranker: Optional[str] = None) -> List[int]:
+    """Passage ids best-first: hybrid fusion, then (optionally) the reranker on the top candidates.
+
+    The keyword arguments exist for the evaluation script; the app uses the config defaults.
+    """
+    routing = config.MEETING_ROUTING if routing is None else routing
+    reranker = config.RERANKER if reranker is None else reranker
+
+    qvec = _question_vector(question)
+    vector = _vector_ranking(con, question, meeting_ids, qvec)
+    keyword = _keyword_ranking(con, question, meeting_ids, legacy=legacy_keywords)
+    if not vector and not keyword:
+        return []
+    lists, weights = [vector, keyword], [1.0, 1.0]
+    if routing:
+        meeting = _meeting_ranking(con, qvec, meeting_ids, list(dict.fromkeys(vector + keyword)))
+        if meeting:
+            lists.append(meeting)
+            weights.append(config.MEETING_WEIGHT)
+    scores = _rrf(lists, weights)
+    fused = sorted(scores, key=lambda cid: -scores[cid])
+
+    if reranker in ("local", "cohere"):
+        top = fused[:config.RERANK_CANDIDATES]
+        marks = ",".join("?" * len(top))
+        rows = {r["id"]: r for r in con.execute(f"SELECT * FROM chunks WHERE id IN ({marks})", top)}
+        fused = _rerank(question, [rows[c] for c in top if c in rows], reranker) + fused[config.RERANK_CANDIDATES:]
+    return fused
 
 
 def _widen(con, chunk_ids: Sequence[int]) -> List[sqlite3.Row]:
@@ -471,12 +687,7 @@ def search(question: str, meeting_ids: Sequence[str], k: int = None) -> List[sql
 
     con = connect()
     try:
-        vector = _vector_ranking(con, question, meeting_ids)
-        keyword = _keyword_ranking(con, question, meeting_ids)
-        if not vector and not keyword:
-            return []
-        scores = _rrf([vector, keyword])
-        best = sorted(scores, key=lambda cid: -scores[cid])[:k]
+        best = ranked_ids(con, question, meeting_ids)[:k]
         return _widen(con, best)
     finally:
         con.close()

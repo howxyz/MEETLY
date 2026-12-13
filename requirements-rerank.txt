@@ -1,0 +1,4 @@
+# Only for RERANKER=local (a cross-encoder running on this machine). Not needed for RERANKER=none or cohere.
+# On a CPU-only server the default model (BAAI/bge-reranker-v2-m3, multilingual incl. Arabic) adds
+# roughly a second or more per question for 40 passages; a GPU makes it near-instant.
+sentence-transformers>=3
