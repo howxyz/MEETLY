@@ -60,6 +60,28 @@ def media_duration(path) -> Optional[float]:
         return None
 
 
+def has_video(path) -> bool:
+    """True when the file has a video stream. An audio file (wav, mp3, m4a...) has none."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=codec_type",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=120,
+        ).stdout.strip()
+        return bool(out)
+    except Exception:
+        return True   # cannot tell: keep the original (video) path
+
+
+def cut_audio(path, start: float, length: float, out_path) -> None:
+    """One part of an audio recording as a small mono mp3 (speech needs no more)."""
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-ss", str(int(start)), "-t", str(int(math.ceil(length))),
+         "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "64k", str(out_path)],
+        check=True, capture_output=True, timeout=600,
+    )
+
+
 def _fix_times(text: str, offset: float, length: float) -> str:
     found = [int(h) * 3600 + int(m) * 60 + int(s) for h, m, s in _TS.findall(text)]
     shift = offset if (offset > 0 and found and max(found) < offset and max(found) <= length + 60) else 0
@@ -97,6 +119,61 @@ def repair_times(transcript: str, duration) -> str:
     return text
 
 
+def _transcribe_config():
+    from google.genai import types
+    return types.GenerateContentConfig(
+        temperature=0.0,
+        max_output_tokens=65536,
+        media_resolution=types.MediaResolution.MEDIA_RESOLUTION_LOW,   # ~3x fewer tokens per second
+        thinking_config=types.ThinkingConfig(thinking_budget=0),        # thinking would eat the output limit
+    )
+
+
+def _transcribe_audio_parts(client, upload, path, duration: float, log: Log) -> str:
+    """A long AUDIO recording, in CHUNK-long parts cut locally with ffmpeg.
+
+    Each part is a separate file starting at 0:00, so Gemini is asked for timestamps from the start of
+    the part, and they are then moved to their place in the full recording.
+    """
+    import tempfile
+    from pathlib import Path
+
+    config_ = _transcribe_config()
+    n = math.ceil(duration / CHUNK)
+    parts = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for i in range(n):
+            start, end = i * CHUNK, min((i + 1) * CHUNK, duration)
+            log(f"📝 Transcribing part {i + 1}/{n} ({hms(start)}–{hms(end)})")
+            piece = Path(tmp) / f"part{i + 1}.mp3"
+            cut_audio(path, start, end - start, piece)
+            f = upload(piece, f"upload part {i + 1}")
+            prompt = TRANSCRIBE_PROMPT + (
+                f"\nIMPORTANT: this audio is one part of a longer recording. Transcribe all of it, until its very "
+                f"end. Give timestamps from the start of THIS audio, so the first line should be around [00:00:00], "
+                f"and every speaker turn needs its OWN real timestamp."
+            )
+            try:
+                text = ""
+                for attempt in range(3):
+                    r = keep_trying(lambda: client.models.generate_content(
+                        model=config.TRANSCRIBE_MODEL, contents=[f, prompt], config=config_), f"part {i + 1}", log)
+                    text = _normalize((r.text or "").strip())
+                    if not _looks_broken(text, end - start):
+                        break
+                    log(f"🔁 Part {i + 1} came back with broken timestamps, retrying...")
+                else:
+                    text = _spread_times(text, 0, end - start)
+            finally:
+                try:
+                    client.files.delete(name=f.name)
+                except Exception:
+                    pass
+            # this part's timestamps start at 0:00 by construction, so always move them to the full recording
+            parts.append(_TS.sub(lambda m: f"[{hms(int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) + start)}]", text))
+    return "\n\n".join(p for p in parts if p)
+
+
 def transcribe(video_path, log: Log) -> str:
     from google import genai
     from google.genai import types
@@ -104,23 +181,29 @@ def transcribe(video_path, log: Log) -> str:
     client = genai.Client(api_key=config.GEMINI_API_KEY())
     duration = media_duration(video_path)
 
-    log("⬆️ Sending the video to Gemini...")
-    video = keep_trying(lambda: client.files.upload(file=str(video_path)), "upload", log)
-    started = time.time()
-    while video.state.name == "PROCESSING":
-        time.sleep(10)
-        video = keep_trying(lambda: client.files.get(name=video.name), "upload check", log)
-        if time.time() - started > 3600:
-            raise TimeoutError("Gemini took too long to prepare the video.")
-    if video.state.name != "ACTIVE":
-        raise RuntimeError(f"Gemini could not read this video ({video.state.name}).")
+    def upload(path, what="upload"):
+        f = keep_trying(lambda: client.files.upload(file=str(path)), what, log)
+        started = time.time()
+        while f.state.name == "PROCESSING":
+            time.sleep(10)
+            f = keep_trying(lambda: client.files.get(name=f.name), f"{what} check", log)
+            if time.time() - started > 3600:
+                raise TimeoutError("Gemini took too long to prepare the recording.")
+        if f.state.name != "ACTIVE":
+            raise RuntimeError(f"Gemini could not read this recording ({f.state.name}).")
+        return f
 
-    config_ = types.GenerateContentConfig(
-        temperature=0.0,
-        max_output_tokens=65536,
-        media_resolution=types.MediaResolution.MEDIA_RESOLUTION_LOW,   # ~3x fewer tokens per second
-        thinking_config=types.ThinkingConfig(thinking_budget=0),        # thinking would eat the output limit
-    )
+    long_audio = bool(duration and duration > CHUNK + 60 and not has_video(video_path))
+    if long_audio:
+        # Gemini can only be told "transcribe minutes X to Y" (video_metadata offsets) for VIDEO files;
+        # for audio it rejects the request. So a long audio file is cut into parts here and each part
+        # is sent on its own.
+        return _transcribe_audio_parts(client, upload, video_path, duration, log)
+
+    log("⬆️ Sending the video to Gemini...")
+    video = upload(video_path)
+
+    config_ = _transcribe_config()
 
     try:
         if not duration or duration <= CHUNK + 60:
@@ -240,6 +323,17 @@ def _meeting_header(i: int, m: dict) -> str:
     return f'==================== MEETING {i}: "{m["title"]}" ({date}) ===================='
 
 
+def _overview(m: dict) -> str:
+    """One line standing in for a meeting the search did not match: its purpose and its topics."""
+    a = m.get("analysis") or {}
+    purpose = (a.get("meeting_purpose") or "").strip()
+    if not purpose:
+        purpose = (a.get("executive_summary") or m.get("summary_md") or "").strip().split("\n")[0][:300]
+    topics = "; ".join(t.strip() for t in (a.get("agenda") or [])[:8] if t and t.strip())
+    line = purpose or "(no summary available)"
+    return f"{line} Topics: {topics}." if topics else line
+
+
 def build_prompt(meetings: List[dict]) -> str:
     import json
     if len(meetings) == 1:
@@ -309,10 +403,11 @@ def chat_stream(system_prompt: str, messages: List[Dict[str, str]]) -> Iterator[
 
 SEARCH_PROMPT = """You are a meeting assistant with access to all of the user's meetings.
 
-You are given TWO kinds of material:
-1. SUMMARY - the minutes of EVERY meeting the user has. This is your complete, reliable picture of
-   what each meeting was about.
-2. RELEVANT PASSAGES - the parts of the actual recordings that a search returned for the current
+You are given THREE kinds of material:
+1. SUMMARY - the full minutes of each meeting the search matched for the current question.
+2. OVERVIEW - for every other meeting, a short line with its purpose and the topics it covered.
+   Together, summaries and overviews are your complete list of the user's meetings.
+3. RELEVANT PASSAGES - the parts of the actual recordings that a search returned for the current
    question. These are verbatim and carry timestamps, but they are only excerpts: a meeting with no
    passage below was simply not matched by this question, NOT a meeting where nothing happened.
 
@@ -320,13 +415,15 @@ RULES
 - Answer ONLY from the material below. Never guess or use outside knowledge.
 - Always say WHICH meeting (title + date) each fact comes from.
 - Cite a timestamp, e.g. [00:14:32], ONLY when you take the fact from a passage. When you take it
-  from a summary, say so instead of inventing a time.
+  from a summary or overview, say so instead of inventing a time.
 - A timestamp written with a leading ~ is approximate: it falls inside one long uninterrupted
   stretch of speech where only the start time is known. Present it as approximate, e.g.
   "around 00:14:30", never as an exact citation.
 - For questions about one detail, prefer the passages: they are the speakers' own words.
 - For sweeping questions ("summarize everything", "all the decisions", "what changed over time"),
-  work from the SUMMARIES of all meetings, and use the passages only for supporting detail.
+  work from the summaries and overviews of all meetings, and use the passages for supporting
+  detail. Overviews are brief: when a meeting is only an overview, say that more detail is in
+  that meeting's own chat rather than concluding it contained nothing else.
 - If several meetings touch the topic, compare them and point out what changed over time.
 - If you cannot find the answer, say so plainly, and add that the user can open a single meeting's
   own chat, where the full recording is searched word by word.
@@ -417,15 +514,24 @@ def build_search_prompt(meetings: List[dict], question: str,
     # oldest first, so "what changed over time" reads in the right direction
     ordered = sorted(meetings, key=lambda m: (m.get("date") or (m.get("created_at") or "")[:10]))
 
+    # FIX: every meeting's full summary used to go in, matched or not - with 18 meetings that was
+    # ~50K of a ~65K-token prompt, spent on meetings the question never touched. Now only meetings
+    # the search matched get their full summary; the rest get a one-line overview (purpose + topics)
+    # so sweeping questions still see every meeting. SEARCH_SUMMARIES=all restores the old prompt.
+    all_summaries = config.SEARCH_SUMMARIES == "all"
     blocks, used = [], 0
     for i, m in enumerate(ordered, start=1):
+        hits = by_meeting.get(m["id"])
+        if not hits and not all_summaries and m["id"] in indexed:
+            blocks.append(f"{_meeting_header(i, m)}\nOVERVIEW: {_overview(m)}\n"
+                          "(no passage of this meeting matched the question)\n")
+            continue
         summary = (m.get("summary_md") or "").strip() or "(no summary available for this meeting)"
         if used + len(summary) > SUMMARY_BUDGET:
             summary = summary[:2000].rstrip() + "\n[... summary shortened to fit the context ...]"
         used += len(summary)
 
         body = f"SUMMARY:\n{summary}\n\n"
-        hits = by_meeting.get(m["id"])
         if hits:
             body += "RELEVANT PASSAGES FROM THE RECORDING:\n" + "\n\n".join(_passage_block(r) for r in hits) + "\n"
         elif m["id"] in indexed:

@@ -1,4 +1,4 @@
-# Retrieval evaluation results
+# Evaluation results
 
 How well Meetly's cross-meeting chat finds the right passage, measured on a public benchmark and on
 real recordings. All runs use the app's own code (`app/index.py`, `app/ai.py`), not a re-implementation.
@@ -122,7 +122,41 @@ passages** (`RETRIEVE_K=3`, about 4 of 23 passages reach the model), so that ret
 
 ---
 
-## 3. What runs in production
+## 3. Answer accuracy on ELITR-Bench
+
+**Data:** [ELITR-Bench](https://github.com/utter-project/ELITR-Bench) (Thonet et al., COLING 2025):
+271 human-written questions with reference answers about 18 real English online project meetings from
+the [ELITR Minuting Corpus](http://hdl.handle.net/11234/1-4692) (manually corrected transcripts, names
+anonymised). Splits: dev (10 meetings, 141 questions) and test2 (8 meetings, 130 questions).
+
+**Setup** (`eval/elitr_eval.py`): every meeting goes through Meetly's own analysis and index; every
+question is answered by Meetly's own chat prompts and scored 1-10 with ELITR-Bench's own judge prompt and
+rubric. Chat and judge model: `gpt-6-luna`.
+- **single**: the one-meeting chat (whole transcript + analysis of the meeting asked about).
+- **rag**: the all-meetings chat, retrieval over all 18 meetings; the question names the meeting.
+
+| Mode | Mean /10 | Score >= 8 | Score <= 2 | Prompt tokens / question |
+|---|---|---|---|---|
+| single (whole transcript) | 8.07 | 80.8% | 5.2% | 17,742 |
+| rag, every meeting's full summary in the prompt (before) | 7.87 | 77.9% | 7.4% | 64,875 |
+| **rag, full summary only for matched meetings (now)** | **7.80** | **76.4%** | **8.1%** | **20,847** |
+
+By split (rag, now): dev 7.95 / 81.6%, test2 7.63 / 70.8%.
+
+**The token fix.** The all-meetings prompt used to carry the full summary of every meeting on every
+question: with 18 meetings that was about 50K of the 65K tokens, spent on meetings the question never
+touched. Now only meetings the search matched get their full summary; the rest get a one-line overview
+(purpose + topics) so sweeping questions still see every meeting (`SEARCH_SUMMARIES=matched`, default;
+`all` restores the old prompt). Tokens per question fell 68% for a 0.07-point change in score, which is
+within run-to-run judge noise (dev went up 0.06, test2 down 0.22).
+
+**For reference**, the paper's own runs on test2 (judged by GPT-4, single meeting in context): GPT-4
+8.33 / 85% scored 8+, GPT-3.5 7.48 / 71%. Meetly's rag on test2: 7.63 / 71%. The judges differ, and
+here the judge is the same model that answers, which can favour its own answers, so compare loosely.
+
+---
+
+## 4. What runs in production
 
 | Setting | Value | Why |
 |---|---|---|
@@ -130,6 +164,7 @@ passages** (`RETRIEVE_K=3`, about 4 of 23 passages reach the model), so that ret
 | `RETRIEVE_K` | `14` | favours not missing the answer; about 12K tokens per question |
 | `RERANKER` | `none` | built and measured (+6 Hit@1), but per-account data is still small: retrieval already sends nearly every passage, and a cross-encoder adds 1-3 s per question on a CPU-only server. Turn on (`local` on a GPU, or `cohere`) when accounts grow |
 | `MEETING_ROUTING` | `0` | lowered accuracy on QMSum |
+| `SEARCH_SUMMARIES` | `matched` | full summaries only for meetings the search matched, one-line overview for the rest: 68% fewer tokens on ELITR-Bench at the same score |
 | `CONDENSE_QUERY` | `1` | follow-ups ("and when is she leaving?") are rewritten into a standalone question before searching. Not measurable on QMSum (single-turn questions); checked directly: "and when is she leaving?" → "When is Christine Lagarde leaving her role as president of the European Central Bank?" |
 
 ## Reproduce
@@ -140,4 +175,10 @@ pip install -r requirements.txt -r requirements-rerank.txt
 export OPENAI_API_KEY=...
 python retrieval_eval.py --qmsum ../QMSum --split val  --meeting-weights 0.5,1,2 --reranker local
 python retrieval_eval.py --qmsum ../QMSum --split test --meeting-weights 1        --reranker local
+```
+
+ELITR-Bench (needs the ELITR-Bench `data.zip`, password `utter`, and the ELITR Minuting Corpus):
+
+```bash
+python eval/elitr_eval.py --bench ../ELITR-Bench/data --corpus ../ELITR-minuting-corpus --out elitr_results
 ```

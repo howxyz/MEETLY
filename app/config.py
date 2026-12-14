@@ -54,6 +54,10 @@ COHERE_API_KEY = lambda: _get("COHERE_API_KEY")
 # before searching, using the conversation so far.
 CONDENSE_QUERY = _get("CONDENSE_QUERY", "1") != "0"
 CONDENSE_MODEL = _get("CONDENSE_MODEL", CHAT_MODEL)
+# All-meetings chat: "matched" (default) sends the full summary only for meetings the search
+# matched and a one-line overview for the rest; "all" sends every meeting's full summary (the old
+# behaviour, ~4x the tokens with many meetings).
+SEARCH_SUMMARIES = _get("SEARCH_SUMMARIES", "matched").lower()
 
 # --- Website ---
 APP_URL = _get("APP_URL", "http://localhost:8000").rstrip("/")   # public address of the site
